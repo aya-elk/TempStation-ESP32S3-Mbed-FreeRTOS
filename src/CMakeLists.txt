@@ -1,0 +1,15 @@
+idf_component_register(
+    SRCS
+        "main.cpp"
+        "dht11.cpp"
+        "lcd_i2c.cpp"
+    INCLUDE_DIRS
+        "."
+        "../include"
+    REQUIRES
+        driver
+        freertos
+        log
+        esp_timer
+        esp_rom
+)
