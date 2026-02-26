@@ -1,21 +1,13 @@
 /**
  * main.cpp  -  Home Temperature Station
  * Board   : ESP32-S3 N16R8
- * HAL     : mbed-style (mbed_hal.h)
- *
- * Comportement :
- *   - Affiche Temp + Humidite sur LCD toutes les 2 s
- *   - LED clignote 1 Hz (heartbeat normal)
- *   - Si Temp > TEMP_HIGH_C  → LED fixe + buzzer 3 bips + LCD alerte
- *   - Si Hum  > HUM_HIGH_PCT → LED fixe + buzzer 2 bips + LCD alerte
- *   - Erreur capteur         → LCD "Sensor Error" + 1 bip court
- *   - Retour normal          → LED reprend clignotement
  */
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "driver/gpio.h"
+#include "driver/ledc.h"
 
 #include "mbed_hal.h"
 #include "config.h"
@@ -24,73 +16,136 @@
 
 static const char* TAG = "TempStation";
 
-// ── Peripheraux ───────────────────────────────────────────────────
-static DigitalOut led   (PIN_LED,    0);
-static DigitalOut buzzer(PIN_BUZZER, 0);
-static Dht11      sensor(PIN_DHT11);
+// ── PWM Buzzer ────────────────────────────────────────────────────
+#define BUZZER_CHANNEL  LEDC_CHANNEL_0
+#define BUZZER_TIMER    LEDC_TIMER_0
+#define BUZZER_FREQ_HZ  2000
+#define BUZZER_RES      LEDC_TIMER_10_BIT
+#define BUZZER_DUTY     512
 
-static I2C*    i2c_bus = nullptr;
-static LcdI2C* lcd     = nullptr;
-
-// ── Heartbeat Ticker ──────────────────────────────────────────────
-static volatile bool g_alert = false;
-static bool          g_hb    = false;
-
-static void on_tick()
+static void buzzer_init()
 {
-    if (!g_alert) {
-        g_hb = !g_hb;
-        led.write(g_hb ? 1 : 0);
-    }
+    ledc_timer_config_t timer{};
+    timer.speed_mode      = LEDC_LOW_SPEED_MODE;
+    timer.duty_resolution = BUZZER_RES;
+    timer.timer_num       = BUZZER_TIMER;
+    timer.freq_hz         = BUZZER_FREQ_HZ;
+    timer.clk_cfg         = LEDC_AUTO_CLK;
+    ledc_timer_config(&timer);
+
+    ledc_channel_config_t ch{};
+    ch.speed_mode = LEDC_LOW_SPEED_MODE;
+    ch.channel    = BUZZER_CHANNEL;
+    ch.timer_sel  = BUZZER_TIMER;
+    ch.intr_type  = LEDC_INTR_DISABLE;
+    ch.gpio_num   = PIN_BUZZER;
+    ch.duty       = 0;
+    ch.hpoint     = 0;
+    ledc_channel_config(&ch);
 }
 
-// ── Buzzer N bips ─────────────────────────────────────────────────
+static void buzzer_on()
+{
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, BUZZER_CHANNEL, BUZZER_DUTY);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, BUZZER_CHANNEL);
+}
+
+static void buzzer_off()
+{
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, BUZZER_CHANNEL, 0);
+    ledc_update_duty(LEDC_LOW_SPEED_MODE, BUZZER_CHANNEL);
+}
+
 static void beep(int n, int on_ms = 150, int gap_ms = 150)
 {
     for (int i = 0; i < n; i++) {
-        buzzer = 1;
-        wait_ms(on_ms);
-        buzzer = 0;
-        wait_ms(gap_ms);
+        buzzer_on();  wait_ms(on_ms);
+        buzzer_off(); wait_ms(gap_ms);
     }
 }
 
-// ── Alerte : LED fixe + bips + message LCD ───────────────────────
-static void trigger_alert(const char* line0, const char* line1, int beeps)
+// ── Peripheraux ───────────────────────────────────────────────────
+static DigitalOut* led    = nullptr;
+static Dht11*      sensor = nullptr;
+static I2C*        i2c    = nullptr;
+static LcdI2C*     lcd    = nullptr;
+
+static volatile bool g_alert = false;
+static bool          g_hb    = false;
+static int           g_read_count = 0;
+
+// ── Ticker LED ────────────────────────────────────────────────────
+static void on_tick()
 {
-    g_alert = true;
-    led     = 1;
-    buzzer  = 0;
-
-    lcd->setCursor(0, 0);
-    lcd->print(line0);
-    lcd->setCursor(0, 1);
-    lcd->print(line1);
-
-    beep(beeps);
-    ESP_LOGW(TAG, "ALERT: %s", line0);
+    if (g_alert) {
+        g_hb = !g_hb;
+        led->write(g_hb ? 1 : 0);
+    } else {
+        led->write(1);
+    }
 }
 
-// ── Retour etat normal ────────────────────────────────────────────
-static void clear_alert()
-{
-    g_alert = false;
-    buzzer  = 0;
-    // LED reprend le clignotement via Ticker
-}
-
-// ── Affichage lecture normale ─────────────────────────────────────
+// ── Affichage normal ──────────────────────────────────────────────
 static void show(float t, float h)
+{
+    char buf[17];
+    lcd->setCursor(0, 0);
+    snprintf(buf, sizeof(buf), "Temp:%5.1f C    ", (double)t);
+    lcd->print(buf);
+    lcd->setCursor(0, 1);
+    snprintf(buf, sizeof(buf), "Hum: %5.1f %%   ", (double)h);
+    lcd->print(buf);
+}
+
+// ── Cycle tic alerte ──────────────────────────────────────────────
+static void tic(float t, float h)
 {
     char buf[17];
 
     lcd->setCursor(0, 0);
+    snprintf(buf, sizeof(buf), "TEMP:%5.1fC !!  ", (double)t);
+    lcd->print(buf);
+    lcd->setCursor(0, 1);
+    lcd->print("!!  ALERTE  !!  ");
+
+    buzzer_on();  wait_ms(200);
+    buzzer_off(); wait_ms(200);
+
+    lcd->setCursor(0, 0);
     snprintf(buf, sizeof(buf), "Temp:%5.1f C    ", (double)t);
     lcd->print(buf);
-
     lcd->setCursor(0, 1);
     snprintf(buf, sizeof(buf), "Hum: %5.1f %%   ", (double)h);
     lcd->print(buf);
+
+    wait_ms(400);
+}
+
+// ── Log organise sur Serial Monitor ──────────────────────────────
+static void log_reading(float t, float h, bool alert)
+{
+    g_read_count++;
+    printf("\r\n");
+    printf("╔══════════════════════════════╗\r\n");
+    printf("║   LECTURE #%-3d               ║\r\n", g_read_count);
+    printf("╠══════════════════════════════╣\r\n");
+    printf("║  Temperature : %5.1f  C      ║\r\n", (double)t);
+    printf("║  Humidite    : %5.1f  %%     ║\r\n", (double)h);
+    printf("║  Seuil alerte: %5.1f  C      ║\r\n", (double)TEMP_HIGH_C);
+    printf("║  Etat        : %-14s  ║\r\n", alert ? "!!! ALERTE !!!" : "Normal");
+    printf("╚══════════════════════════════╝\r\n");
+}
+
+static void log_error()
+{
+    g_read_count++;
+    printf("\r\n");
+    printf("╔══════════════════════════════╗\r\n");
+    printf("║   LECTURE #%-3d               ║\r\n", g_read_count);
+    printf("╠══════════════════════════════╣\r\n");
+    printf("║  !! ERREUR CAPTEUR DHT11 !!  ║\r\n");
+    printf("║  Verifier le cablage GPIO4   ║\r\n");
+    printf("╚══════════════════════════════╝\r\n");
 }
 
 // ── Tache capteur ─────────────────────────────────────────────────
@@ -99,73 +154,71 @@ static void sensor_task(void* /*arg*/)
     ESP_LOGI(TAG, "Sensor task started");
 
     while (true) {
-        Dht11Data d = sensor.read();
+        Dht11Data d = sensor->read();
 
         if (d.valid) {
-            ESP_LOGI(TAG, "T=%.0fC  H=%.0f%%", d.temperature, d.humidity);
+            bool alert = (d.temperature > TEMP_HIGH_C);
+            log_reading(d.temperature, d.humidity, alert);
 
-            if (d.temperature > TEMP_HIGH_C) {
-                char l0[17], l1[17];
-                snprintf(l0, sizeof(l0), "TEMP:%.0fC HIGH! ", (double)d.temperature);
-                snprintf(l1, sizeof(l1), "!!  ALERTE  !!  ");
-                trigger_alert(l0, l1, 3);
-
-            } else if (d.humidity > HUM_HIGH_PCT) {
-                char l0[17], l1[17];
-                snprintf(l0, sizeof(l0), "HUM:%.0f%% HIGH! ", (double)d.humidity);
-                snprintf(l1, sizeof(l1), "!!  ALERTE  !!  ");
-                trigger_alert(l0, l1, 2);
-
+            if (alert) {
+                g_alert = true;
+                int elapsed = 0;
+                while (elapsed < POLL_MS) {
+                    tic(d.temperature, d.humidity);
+                    elapsed += 800;
+                }
             } else {
-                clear_alert();
+                g_alert = false;
+                buzzer_off();
                 show(d.temperature, d.humidity);
+                wait_ms(POLL_MS);
             }
 
         } else {
-            clear_alert();
+            g_alert = false;
+            buzzer_off();
+            log_error();
             lcd->setCursor(0, 0);
             lcd->print("Sensor Error!   ");
             lcd->setCursor(0, 1);
             lcd->print("Check DHT11 wir.");
-            beep(1, 80, 0);
-            ESP_LOGE(TAG, "DHT11 read failed");
+            wait_ms(POLL_MS);
         }
-
-        wait_ms(POLL_MS);
     }
 }
 
 // ── Entry point ───────────────────────────────────────────────────
 extern "C" void app_main(void)
 {
-    ESP_LOGI(TAG, "=== Home Temperature Station (ESP32-S3 N16R8) ===");
+    printf("\r\n");
+    printf("╔══════════════════════════════╗\r\n");
+    printf("║   HOME TEMPERATURE STATION   ║\r\n");
+    printf("║   ESP32-S3 N16R8             ║\r\n");
+    printf("║   Seuil alerte : %.1f C      ║\r\n", (double)TEMP_HIGH_C);
+    printf("╚══════════════════════════════╝\r\n");
 
-    // Laisser l'alim se stabiliser
     wait_ms(500);
 
-    // Init I2C + LCD
-    i2c_bus = new I2C(PIN_SDA, PIN_SCL, I2C_NUM_0, 100000);
-    lcd     = new LcdI2C(*i2c_bus, LCD_ADDR, LCD_COLS, LCD_ROWS);
+    buzzer_init();
 
-    // Ecran de bienvenue
+    led    = new DigitalOut(PIN_LED, 0);
+    i2c    = new I2C(PIN_SDA, PIN_SCL, I2C_NUM_0, 100000);
+    lcd    = new LcdI2C(*i2c, LCD_ADDR, LCD_COLS, LCD_ROWS);
+    sensor = new Dht11(PIN_DHT11);
+
     lcd->setCursor(1, 0);
     lcd->print("Temp Station");
     lcd->setCursor(2, 1);
     lcd->print("ESP32-S3");
 
-    // Test LED + Buzzer au boot pour confirmer qu'ils marchent
-    led = 1; buzzer = 1; wait_ms(300);
-    led = 0; buzzer = 0; wait_ms(200);
-    led = 1; buzzer = 1; wait_ms(300);
-    led = 0; buzzer = 0;
+    led->write(1); beep(2, 200, 150);
+    led->write(0);
 
     wait_ms(1500);
     lcd->clear();
 
-    // Heartbeat LED 1 Hz via Ticker
-    static Ticker heartbeat;
-    heartbeat.attach(on_tick, 1.0f);
+    static Ticker ticker;
+    ticker.attach_us(on_tick, 250000);
 
-    // Lancer tache capteur
     xTaskCreate(sensor_task, "sensor", 4096, nullptr, 5, nullptr);
 }

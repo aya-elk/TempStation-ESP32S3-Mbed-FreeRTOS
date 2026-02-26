@@ -1,9 +1,8 @@
 /**
  * lcd_i2c.cpp
- * HD44780 16×2 LCD via PCF8574 I2C backpack — mbed I2C class.
- *
- * PCF8574 pin → LCD signal:
- *   P0 RS  P1 RW  P2 EN  P3 BL  P4 D4  P5 D5  P6 D6  P7 D7
+ * HD44780 16x2 LCD via PCF8574 I2C backpack.
+ * Reset sequence robuste : fonctionne meme si le LCD est
+ * dans un etat inconnu (reboot sans coupure alim).
  */
 
 #include "lcd_i2c.h"
@@ -11,7 +10,6 @@
 #include <stdio.h>
 #include <string.h>
 
-// ── PCF8574 bit masks ─────────────────────────────────────────────
 #define RS  0x01
 #define RW  0x02
 #define EN  0x04
@@ -21,41 +19,49 @@
 #define D6  0x40
 #define D7  0x80
 
-// ── HD44780 commands ──────────────────────────────────────────────
-#define CMD_CLEAR      0x01
-#define CMD_HOME       0x02
-#define CMD_ENTRY      0x06
-#define CMD_DISP_ON    0x0C
-#define CMD_4BIT_2L    0x28
-#define CMD_DDRAM      0x80
+#define CMD_CLEAR    0x01
+#define CMD_HOME     0x02
+#define CMD_ENTRY    0x06
+#define CMD_DISP_ON  0x0C
+#define CMD_4BIT_2L  0x28
+#define CMD_DDRAM    0x80
 
 static const uint8_t ROW_OFFSET[] = { 0x00, 0x40, 0x14, 0x54 };
-
-// ─────────────────────────────────────────────────────────────────
 
 LcdI2C::LcdI2C(I2C& bus, uint8_t addr, uint8_t cols, uint8_t rows)
     : _bus(bus), _addr(addr), _cols(cols), _rows(rows), _bl(BL)
 {
-    wait_ms(200);
+    // Attente longue : laisse le LCD demarrer proprement
+    wait_ms(500);
 
+    // Eteint tout d'abord pour reset propre
+    _expander(0x00);
+    wait_ms(50);
+
+    // Backlight ON
     _expander(BL);
-    wait_ms(10);
+    wait_ms(50);
 
-    _nibble(0x03, 0); wait_ms(5);
-    _nibble(0x03, 0); wait_ms(5);
-    _nibble(0x03, 0); wait_ms(5);
-    _nibble(0x02, 0); wait_ms(5);
+    // Reset materiel HD44780 : envoyer 0x03 en mode 8-bit 3 fois
+    // (remet le LCD en etat connu peu importe son etat precedent)
+    _nibble(0x03, 0); wait_ms(10);
+    _nibble(0x03, 0); wait_ms(10);
+    _nibble(0x03, 0); wait_ms(10);
 
-    _cmd(CMD_4BIT_2L); wait_ms(2);
-    _cmd(CMD_DISP_ON); wait_ms(2);
-    _cmd(CMD_CLEAR);   wait_ms(5);
-    _cmd(CMD_ENTRY);   wait_ms(2);
+    // Bascule en mode 4-bit
+    _nibble(0x02, 0); wait_ms(10);
+
+    // Configuration
+    _cmd(CMD_4BIT_2L); wait_ms(5);
+    _cmd(CMD_DISP_ON); wait_ms(5);
+    _cmd(CMD_CLEAR);   wait_ms(10);  // clear lent, attendre plus
+    _cmd(CMD_ENTRY);   wait_ms(5);
 }
 
 void LcdI2C::clear()
 {
     _cmd(CMD_CLEAR);
-    wait_ms(5);
+    wait_ms(10);
 }
 
 void LcdI2C::setCursor(uint8_t col, uint8_t row)
@@ -103,9 +109,9 @@ void LcdI2C::_nibble(uint8_t nib, uint8_t flags)
 void LcdI2C::_pulse(uint8_t data)
 {
     _expander(data | EN);
-    wait_us(2);
+    wait_us(5);
     _expander(data & ~EN);
-    wait_us(100);
+    wait_us(200);
 }
 
 void LcdI2C::_expander(uint8_t data)
