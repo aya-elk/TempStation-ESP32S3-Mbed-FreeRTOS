@@ -7,7 +7,7 @@
 #define PIN_SDA      GPIO_NUM_8
 #define PIN_SCL      GPIO_NUM_9
 #define PIN_LED      GPIO_NUM_2
-#define PIN_BUZZER   GPIO_NUM_17  // GPIO1 evite (UART TX)
+#define PIN_BUZZER   GPIO_NUM_15  // GPIO15 : libre sur ESP32-S3 N16R8
 
 // ── LCD ──────────────────────────────────────────────────────────
 #define LCD_ADDR     0x27
@@ -15,7 +15,7 @@
 #define LCD_ROWS     2
 
 // ── Alert thresholds ─────────────────────────────────────────────
-#define TEMP_HIGH_C  21.0f
+#define TEMP_HIGH_C  23.0f
 #define TEMP_LOW_C   0.0f
 #define HUM_HIGH_PCT 80.0f
 
